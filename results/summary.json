@@ -1,0 +1,18 @@
+{
+ "rate": {
+  "headline": "Streamgres sustained at least 28,000 writes per second",
+  "why": "At 32,000 the writers and PostgreSQL could not produce the load (about 29,256/s), so this is a lower bound. Streamgres's own limit was not reached: it was using 1.0 of its 2 cores."
+ },
+ "busy": {
+  "headline": "One busy channel: Streamgres kept up with 2,800 viewers, not with 3,200",
+  "why": "At 100 writes per second, 2,800 viewers means 280,000 deliveries per second. At 3,200 viewers it did not hold in every run (4 \u00d7 unstable, 1 \u00d7 keeping up). That is with its defaults: 2 cores, 1 group thread."
+ },
+ "hydrate": {
+  "headline": "A new client gets its first 500 rows in 3.9 ms, or 2.0 ms when another client already holds that query",
+  "why": "Measured at the client: from just before its WebSocket opens until the poke with its complete result has been applied. Medians across runs."
+ },
+ "update": {
+  "headline": "One change reaches a client 1.0\u20131.1 ms after its commit, depending on the query",
+  "why": "One write at a time, each waited for before the next, so nothing queues. Timed from PostgreSQL's commit to the client applying the change. Medians across runs."
+ }
+}

@@ -1,0 +1,1 @@
+{"streamgres_commit": "140f5a70788792d568717565658a662d41c6865e", "postgres": "postgres (PostgreSQL) 17.12 (Debian 17.12-1.pgdg13+1)", "machine": "Apple M1 Pro", "macos": "26.5.1", "podman": "podman version 5.8.6", "pods": {"streamgres": ["0-1", "3g"], "postgres": ["2", "1536m"], "load": ["3-6", "4g"], "side": ["7", "512m"]}}

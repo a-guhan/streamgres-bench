@@ -1,0 +1,314 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streamgres Benchmarks</title>
+<style>
+:root { color-scheme: light; --page:#f7f7f6; --surface:#fff; --ink:#191919; --muted:#666; --line:#e6e6e4; --axis:#c9c9c6;
+  --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { color-scheme: dark; --page:#111; --surface:#191919;
+  --ink:#efefef; --muted:#9c9c9c; --line:#2c2c2c; --axis:#4a4a4a; --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; } }
+:root[data-theme="dark"] { color-scheme: dark; --page:#111; --surface:#191919; --ink:#efefef; --muted:#9c9c9c; --line:#2c2c2c;
+  --axis:#4a4a4a; --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.55 system-ui, sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 28px 20px 80px; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 36px; overflow-x: auto; }
+.tabs button { font: inherit; font-size: 15px; background: none; border: 0; border-bottom: 2px solid transparent; color: var(--muted);
+  padding: 10px 14px; cursor: pointer; white-space: nowrap; }
+.tabs button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--ink); font-weight: 600; }
+.tabs button:focus-visible { outline: 2px solid var(--s1); outline-offset: -2px; }
+h1 { font-size: clamp(26px, 4.5vw, 36px); line-height: 1.15; margin: 0 0 12px; text-wrap: balance; }
+h2 { font-size: 20px; margin: 0 0 4px; }
+p { margin: 0 0 12px; max-width: 70ch; }
+.muted { color: var(--muted); }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 28px; margin: 32px 0; padding: 20px 0; border-block: 1px solid var(--line); }
+.stats b { display: block; font-size: 28px; line-height: 1.2; font-weight: 600; }
+.stats span { color: var(--muted); font-size: 14px; }
+section { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 22px; margin: 0 0 22px; }
+.plot { position: relative; margin-top: 12px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--muted); font-size: 12px; }
+svg text.strong { fill: var(--ink); font-weight: 600; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 14px; margin-top: 10px; }
+.key { display: inline-block; width: 18px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 7px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--axis); border-radius: 8px;
+  padding: 8px 11px; font-size: 13px; box-shadow: 0 4px 14px #0002; white-space: nowrap; z-index: 2; }
+.tip b { margin-right: 6px; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 7px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+th:first-child, td:first-child { text-align: left; }
+td.wrap { white-space: normal; text-align: left; min-width: 220px; }
+ul, ol { margin: 0; padding-left: 20px; } li { margin: 5px 0; max-width: 72ch; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 24px; }
+</style>
+</head>
+<body><main>
+<nav class="tabs" role="tablist" id="tabs"></nav>
+<div id="panels"></div>
+</main>
+<script>
+const D = /*DATA*/null;
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; };
+const num = (v, d = 0) => v == null ? "–" : v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+const ms = v => v == null ? "–" : v >= 1000 ? num(v / 1000, 2) + " s" : num(v, v < 10 ? 2 : v < 100 ? 1 : 0) + " ms";
+const size = t => { const [a, b] = t.split("-").map(Number); return (b ?? a) - a + 1; };
+const C = ["var(--s1)", "var(--s2)", "var(--s3)", "var(--s4)"];
+const NS = "http://www.w3.org/2000/svg";
+function svg(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  parent?.append(e); return e;
+}
+function ticks(max) {
+  const step = [1, 2, 2.5, 5, 10].map(m => m * 10 ** Math.floor(Math.log10(max / 4))).find(s => max / s <= 5) || max;
+  const out = []; for (let v = 0; v < max + step; v += step) out.push(v); return out;
+}
+
+// series: {name, color, points: [[x, y]]}. One crosshair and one tooltip for all of them.
+// log: a log y axis, for values that span ms to seconds.
+function lines(host, o) {
+  const { series, x, y, xmax, ytop, note, dots = true, refs = [], hrefs = [], xlabel, title, log } = o;
+  const W = Math.max(320, host.clientWidth), H = 330, L = 62, R = 18, T = refs.length ? 34 : 16, B = 46;
+  host.replaceChildren();
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: 0, "aria-label": title }, host);
+  const ys = series.flatMap(s => s.points.map(p => p[1])).filter(v => v != null);
+  let Y, yt;
+  if (log) {
+    const lo = Math.floor(Math.log10(Math.max(Math.min(...ys), 0.1))), hi = Math.ceil(Math.log10(Math.max(...ys, 1)));
+    yt = []; for (let e = lo; e <= hi; e++) yt.push(10 ** e);
+    Y = v => H - B - (Math.log10(Math.max(v, 10 ** lo)) - lo) / Math.max(hi - lo, 1) * (H - T - B);
+  } else {
+    yt = ticks(ytop ?? Math.max(...ys, 0.001)); const ymax = ytop ?? yt.at(-1);
+    yt = yt.filter(v => v <= ymax * 1.0001); Y = v => H - B - v / ymax * (H - T - B);
+  }
+  const X = v => L + v / xmax * (W - L - R);
+  for (const v of yt) {
+    svg("line", { x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: v === yt[0] ? "var(--axis)" : "var(--line)" }, root);
+    svg("text", { x: L - 9, y: Y(v) + 4, "text-anchor": "end" }, root, y(v));
+  }
+  const xt = ticks(xmax).filter(v => v <= xmax);
+  for (const v of xt.filter((v, i) => W > 520 || i % 2 === 0)) svg("text", { x: X(v), y: H - B + 19, "text-anchor": "middle" }, root, num(v));
+  svg("text", { x: (L + W - R) / 2, y: H - 6, "text-anchor": "middle" }, root, xlabel + (log ? " · log scale" : ""));
+  for (const r of refs) {
+    svg("line", { x1: X(r.x), x2: X(r.x), y1: T, y2: H - B, stroke: "var(--muted)", "stroke-width": 1.5, "stroke-dasharray": "6 4" }, root);
+    svg("text", { x: X(r.x) + 6, y: T - 12, "text-anchor": "end", class: "strong" }, root, r.label);
+  }
+  for (const r of hrefs) {
+    svg("line", { x1: L, x2: W - R, y1: Y(r.y), y2: Y(r.y), stroke: "var(--muted)", "stroke-width": 1.5, "stroke-dasharray": "6 4" }, root);
+    svg("text", { x: L + 6, y: Y(r.y) - 7, class: "strong" }, root, r.label);
+  }
+  const cross = svg("line", { y1: T, y2: H - B, stroke: "var(--axis)", visibility: "hidden" }, root);
+  for (const s of series) {
+    const pts = s.points.filter(p => p[1] != null);
+    svg("path", { d: pts.map((p, i) => (i ? "L" : "M") + X(p[0]) + " " + Y(p[1])).join(""), fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, root);
+    if (dots) for (const p of pts) svg("circle", { cx: X(p[0]), cy: Y(p[1]), r: 4.5, fill: s.color, stroke: "var(--surface)", "stroke-width": 2 }, root);
+  }
+  const tip = el("div", null, "tip"); tip.hidden = true; host.append(tip);
+  const xs = [...new Set(series.flatMap(s => s.points.map(p => p[0])))].sort((a, b) => a - b); let at = 0;
+  const show = i => {
+    at = Math.max(0, Math.min(xs.length - 1, i)); const v = xs[at];
+    tip.replaceChildren(el("div", x(v), "muted"));
+    for (const s of series) { const p = s.points.find(p => p[0] === v); if (!p || p[1] == null) continue;
+      const row = el("div"), k = el("span", null, "key"); k.style.background = s.color; row.append(k, el("b", y(p[1], true)), el("span", s.name, "muted")); tip.append(row); }
+    const extra = note?.(v); if (extra) tip.append(el("div", extra, "muted"));
+    tip.hidden = false; cross.setAttribute("x1", X(v)); cross.setAttribute("x2", X(v)); cross.setAttribute("visibility", "visible");
+    const scale = host.clientWidth / W, px = X(v) * scale;
+    tip.style.top = T + 18 + "px"; tip.style.left = (px + tip.offsetWidth + 16 > host.clientWidth ? Math.max(0, px - tip.offsetWidth - 12) : px + 12) + "px";
+  };
+  const hide = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+  root.onpointermove = e => { const b = root.getBoundingClientRect(), v = ((e.clientX - b.left) / b.width * W - L) / (W - L - R) * xmax;
+    show(xs.reduce((m, c, i) => Math.abs(c - v) < Math.abs(xs[m] - v) ? i : m, 0)); };
+  root.onpointerleave = hide; root.onblur = hide; root.onfocus = () => show(at);
+  root.onkeydown = e => { if (e.key === "ArrowRight") show(at + 1); if (e.key === "ArrowLeft") show(at - 1); };
+  if (series.length > 1) {
+    const legend = el("div", null, "legend");
+    for (const s of series) { const item = el("span"), k = el("span", null, "key"); k.style.background = s.color; item.append(k, s.name); legend.append(item); }
+    host.append(legend);
+  }
+}
+
+// Page pieces. Each chart remembers how to draw itself, so tabs and resizes can redraw.
+const charts = [];
+function card(panel, title, note) {
+  const s = el("section"); s.append(el("h2", title)); if (note) s.append(el("p", note, "muted")); panel.append(s); return s;
+}
+function chart(panel, title, note, opts) {
+  const s = card(panel, title, note), host = el("div", null, "plot"); s.append(host);
+  charts.push({ panel, draw: () => lines(host, typeof opts === "function" ? opts() : opts) });
+}
+function table(parent, head, rows) {
+  const t = el("table"), h = el("tr"); head.forEach(x => h.append(el("th", x))); const th = el("thead"); th.append(h); const b = el("tbody");
+  for (const r of rows) { const tr = el("tr"); r.forEach((c, i) => { const td = el("td", c); if (i === r.length - 1 && head.at(-1) === "Notes") td.className = "wrap"; tr.append(td); }); b.append(tr); }
+  t.append(th, b); const wrap = el("div", null, "scroll"); wrap.append(t); parent.append(wrap);
+}
+function intro(panel, t, setup, stats) {
+  panel.append(el("h1", t.headline), el("p", t.why), el("p", setup, "muted"));
+  const box = el("div", null, "stats");
+  for (const [v, l] of stats) { const d = el("div"); d.append(el("b", v), el("span", l)); box.append(d); }
+  panel.append(box);
+}
+function lists(panel, can, cannot) {
+  const s = el("section", null, "two");
+  for (const [title, items] of [["What this shows", can], ["What it does not show", cannot]]) {
+    const d = el("div"), ul = el("ul"); d.append(el("h2", title)); items.forEach(i => ul.append(el("li", i))); d.append(ul); s.append(d);
+  }
+  panel.append(s);
+}
+function everyRun(panel, t, extra = []) {
+  const s = card(panel, "Every run", "Runs marked “not valid” broke a rule set before the first run, so they say nothing about Streamgres.");
+  table(s, ["Run", ...extra.map(e => e[0]), "p50", ...t.runs[0].secs.map(x => `p99, ${x} s`), "Max", "Data correct", "Verdict", "Notes"],
+    t.runs.map(r => [r.name, ...extra.map(e => e[1](r)), ms(r.p50), ...r.p99.map(ms), ms(r.max), r.right ? "yes" : "no", r.verdict, r.notes.join("; ")]));
+}
+const versions = v => `Streamgres ${v.streamgres_commit.slice(0, 10)}, ${v.postgres}, macOS ${v.macos}, ${v.podman}.`;
+
+function rateTab(panel, t) {
+  const F = t.fences, top = t.top, valid = t.points.filter(p => p.p99), typ = t.typical;
+  intro(panel, t, `Each write edits one 1 KB message, in its own transaction, watched by 2 of 200 clients. Streamgres had ${size(F.streamgres)} pinned cores and 4 GB, PostgreSQL ${size(F.postgres)}, the load generator ${size(F.load)}, all inside one VM on an ${t.versions.machine}.`, [
+    [ms(t.half.p99?.[2]), `p99 at ${num(t.half.x)} writes/s, about half the top rate`],
+    [ms(top.p99?.[2]), `p99 at ${num(top.x)} writes/s, the top rate`],
+    [num(top.cores.streamgres, 2) + " of " + size(F.streamgres), "Streamgres cores in use at the top rate"],
+    [num(t.deliveries / 1e6, 1) + " million", t.all_right ? "deliveries measured, and every client matched PostgreSQL" : "deliveries measured; some clients were wrong"]]);
+  const xmax = Math.ceil(Math.max(...t.points.map(p => p.committed)) / 5000) * 5000;
+  const short = t.points.find(p => !p.valid), refs = short ? [{ x: short.committed, label: `Asked for ${num(short.x)}, writers reached ${num(short.committed)}/s` }] : [];
+  const info = v => { const p = t.points.find(p => p.committed === v); return p && `${p.valid} valid of ${p.runs} run${p.runs > 1 ? "s" : ""}` + (p.p99_range && p.valid > 1 ? `, 120 s p99 from ${ms(p.p99_range[0])} to ${ms(p.p99_range[1])}` : ""); };
+  const rate = v => num(v) + " writes/s committed", msy = (v, full) => full ? ms(v) : num(v, v % 1 ? 1 : 0) + " ms";
+  chart(panel, "Latency rises with load, but not with time", "p99 time from PostgreSQL's commit until a client has the change. If Streamgres were falling behind, the 120-second line would climb away from the 30-second line.",
+    { title: "p99 latency by committed writes per second", xmax, x: rate, y: msy, note: info, refs, xlabel: "Committed writes per second",
+      series: typ.secs.map((s, i) => ({ name: `first ${s} seconds`, color: C[i], points: valid.map(p => [p.committed, p.p99[i]]) })) });
+  chart(panel, "CPU used by each pod", "Share of each pod's own cores in use. If no pod is near 100%, CPU alone did not set the limit.",
+    { title: "CPU use by committed writes per second", xmax, ytop: 100, x: rate, y: (v, full) => num(v, full ? 1 : 0) + "%", refs, xlabel: "Committed writes per second",
+      series: [["streamgres", "Streamgres"], ["postgres", "PostgreSQL"], ["load", "Load generator"]].map(([k, n], i) => ({ name: `${n} (${size(F[k])} cores)`, color: C[i], points: t.points.map(p => [p.committed, p.use[k]]) })) });
+  const S = typ.seconds, n = S.committed.length, sec = v => `second ${v}`;
+  chart(panel, `Second by second at ${num(typ.target)} writes/s`, "Writes committed each second, and deliveries that reached clients divided by the 2 viewers. One typical run. The two lines overlap when delivery keeps up.",
+    { title: "Committed and delivered per second", xmax: n, dots: false, x: sec, y: v => num(v), note: v => `${num(S.backlog[v - 1])} deliveries still on their way`, xlabel: "Seconds into the measurement",
+      series: [{ name: "committed", color: C[0], points: S.committed.map((v, i) => [i + 1, v]) }, { name: "delivered", color: C[1], points: S.delivered.map((v, i) => [i + 1, v / 2]) }] });
+  chart(panel, `Latency second by second at ${num(typ.target)} writes/s`, "p50 and p99 for each second of the same run. A backlog would show as a line that keeps rising.",
+    { title: "Latency per second", xmax: n, dots: false, x: sec, y: msy, xlabel: "Seconds into the measurement",
+      series: ["p50", "p99"].map((q, k) => ({ name: q, color: C[k], points: S.p50_p99_ms.map((v, i) => [i + 1, v[k]]) })) });
+  const s = card(panel, "Results by rate", "Median of the valid runs. The true latency lies between “from commit” and “from send”, because the writer hears about a commit slightly after it happens.");
+  table(s, ["Target/s", "Committed/s", "Runs", "p50 from commit", "p50 from send", "p99 from commit", "Lowest to highest", "p99 from send", "Streamgres cores", "Verdict"],
+    t.points.map(p => [num(p.x), num(p.committed), `${p.valid}/${p.runs}`, ms(p.p50), ms(p.sent_p50), ms(p.p99?.[2]), p.valid > 1 ? `${ms(p.p99_range[0])} to ${ms(p.p99_range[1])}` : "–", ms(p.sent_p99), num(p.cores.streamgres, 2), [...new Set(p.verdicts)].join(", ")]));
+  lists(panel, [`On this machine, ${num(top.x)} single-row edits per second held for 2 minutes in ${top.valid} of ${top.runs} runs.`,
+    t.all_right ? "After every run, all 200 client copies matched PostgreSQL exactly." : "In some runs, client copies did not match PostgreSQL. See the table.",
+    "Changes that were still on their way when writing stopped are counted, not dropped."],
+    ["How it behaves with more viewers per write: see the Busy channel tab.", "Whether the rate holds for longer than 2 minutes.",
+     "What limited the writers and PostgreSQL. No pod was out of CPU, so the cause is unknown.",
+     "How it compares with Zero, Electric or any other engine.", "Numbers for a server: macOS can move the VM's cores at any time, and this disk confirms commits very quickly."]);
+  everyRun(panel, t, [["Committed/s", r => num(r.committed)]]);
+  panel.append(el("p", versions(t.versions), "muted"));
+}
+
+function busyTab(panel, t) {
+  const F = t.fences, top = t.top, broke = t.broke, names = Object.keys(t.lines), main = t.lines[t.main];
+  const perViewer = (top.rss_mb - main[0].rss_mb) / (top.x - main[0].x);
+  const threeCores = names.find(n => n.startsWith("3 cores, 1 "));
+  const third = broke && threeCores && t.lines[threeCores].find(p => p.x === broke.x && p.all_keep_up);
+  const xall = Math.ceil(Math.max(...names.flatMap(n => t.lines[n].map(p => p.x))) / 400) * 400;
+  intro(panel, t, `All clients watch the same channel of 50 messages of 1 KB, and ${num(t.rate)} edits a second go to it, so each edit goes to every viewer. Streamgres ran with its defaults on ${size(F.streamgres)} pinned cores, PostgreSQL on ${size(F.postgres)}, the load generator on ${size(F.load)}, all inside one VM on an ${t.versions.machine}.`, [
+    [num(top.x), `viewers kept up with, ${num(top.per_s)} deliveries a second`],
+    [ms(top.p99?.[2]), `p99 at ${num(top.x)} viewers` + (top.last_p99 ? `; the last viewer of each change, ${ms(top.last_p99)}` : "")],
+    third ? [ms(third.p99[2]), `p99 at ${num(broke.x)} viewers with a third core; ${ms(broke.p99?.[2])} with the defaults`]
+          : [broke ? num(broke.x) : "–", broke ? "viewers, where it fell behind" : "no count fell behind"],
+    [num(perViewer, 2) + " MB", "of Streamgres memory for each extra viewer"]]);
+  const xmax = Math.ceil(Math.max(...main.map(p => p.x)) / 400) * 400, vx = v => num(v) + " viewers";
+  const msy = (v, full) => full ? ms(v) : ms(v);
+  const info = v => { const p = main.find(p => p.x === v); return p && `${num(p.per_s)} deliveries/s · ${p.valid} valid of ${p.runs} · ${[...new Set(p.verdicts)].join(", ")}`; };
+  chart(panel, "Latency by number of viewers", `p99 time from commit until a viewer has the change, with Streamgres's defaults. While it keeps up, the 30, 60 and 120-second lines stay together; when it falls behind, the longer windows climb away.`,
+    { title: "p99 latency by viewers", log: true, xmax, x: vx, y: msy, note: info, xlabel: "Viewers on the one channel",
+      series: [...main[0].p99 ? [0, 1, 2].map(i => ({ name: `first ${t.runs[0].secs[i]} seconds`, color: C[i], points: main.map(p => [p.x, p.p99?.[i]]) })) : [],
+               { name: "last viewer of each change, 120 s", color: C[3], points: main.map(p => [p.x, p.last_p99 || null]) }] });
+  chart(panel, "Where the CPU goes", `CPU used by Streamgres's threads, in cores, with its defaults. Building pokes (group thread) and writing them to sockets (server threads) share its ${size(F.streamgres)} cores; when their total levels off, changes queue up.`,
+    { title: "Streamgres CPU by thread", xmax, x: vx, y: (v, full) => num(v, full ? 2 : 1), hrefs: [{ y: 1, label: "one core, the most one thread can use" }, { y: size(F.streamgres), label: "all of Streamgres's cores" }], xlabel: "Viewers on the one channel",
+      ytop: Math.max(2, Math.ceil(Math.max(...main.map(p => p.cores.streamgres)))),
+      series: [{ name: "group thread", color: C[0], points: main.map(p => [p.x, p.threads.groups]) },
+               { name: "server threads (sockets)", color: C[1], points: main.map(p => [p.x, p.threads.server]) },
+               { name: `all of Streamgres (${size(F.streamgres)} cores)`, color: C[2], points: main.map(p => [p.x, p.cores.streamgres]) }] });
+  chart(panel, "Where the wait happens", "Streamgres's own timing of each stage, mean per change, with its defaults.",
+    { title: "Stage times by viewers", log: true, xmax, x: vx, y: msy, xlabel: "Viewers on the one channel",
+      series: Object.entries(D.stages).map(([k, n], i) => ({ name: n, color: C[i], points: main.map(p => [p.x, p.stages[k] || null]) })) });
+  if (names.length > 1) {
+    chart(panel, "What changes the limit", "p99 over the full 120 seconds, for each setting tried. A line that stays flat further to the right kept up with more viewers.",
+      { title: "p99 by viewers for each setting", log: true, xmax: Math.max(xmax, ...names.flatMap(n => t.lines[n].map(p => p.x))), x: vx, y: msy, xlabel: "Viewers on the one channel",
+        series: names.map((n, i) => ({ name: n, color: C[i], points: t.lines[n].map(p => [p.x, p.p99?.[2] ?? null]) })) });
+  }
+  const sk = t.seconds.kept, sb = t.seconds.behind;
+  chart(panel, "Backlog second by second", "Deliveries committed but not yet seen by their viewer, at the end of each second. It stays near zero while Streamgres keeps up, and keeps growing when it does not.",
+    { title: "Backlog per second", dots: false, xmax: sk.backlog.length, x: v => `second ${v}`, y: v => num(v), xlabel: "Seconds into the measurement",
+      series: [{ name: `${num(sk.viewers)} viewers`, color: C[0], points: sk.backlog.map((v, i) => [i + 1, v]) },
+               ...sb ? [{ name: `${num(sb.viewers)} viewers`, color: C[1], points: sb.backlog.map((v, i) => [i + 1, v]) }] : []] });
+  chart(panel, "Memory", "Streamgres's resident memory at the end of the measurement, for each setting tried.",
+    { title: "Memory by viewers", xmax: xall, x: vx, y: (v, full) => num(v, 0) + " MB", xlabel: "Viewers on the one channel",
+      series: names.map((n, i) => ({ name: n, color: C[i], points: t.lines[n].map(p => [p.x, p.rss_mb]) })) });
+  const s = card(panel, "Results by viewers", "Median of the valid runs for each setting.");
+  table(s, ["Setting", "Viewers", "Deliveries/s", "Runs", "p50", "p99, 120 s", "Last viewer p99", "Group thread", "Server threads", "Streamgres", "Load pod", "Verdict"],
+    names.flatMap(n => t.lines[n].map(p => [n, num(p.x), num(p.per_s), `${p.valid}/${p.runs}`, ms(p.p50), ms(p.p99?.[2]), ms(p.last_p99), num(p.threads.groups, 2), num(p.threads.server, 2), num(p.cores.streamgres, 2), num(p.cores.load, 2), [...new Set(p.verdicts)].join(", ")])));
+  lists(panel, t.can, t.cannot);
+  everyRun(panel, t, [["Setting", r => r.setup], ["Viewers", r => num(r.viewers)]]);
+  panel.append(el("p", versions(t.versions), "muted"));
+}
+
+const right = ok => ok ? "yes" : "no";
+
+function hydrateTab(panel, t) {
+  const F = t.fences, by = Object.fromEntries(t.cases.map(c => [c.case, c])), mid = by["filter-500"] || t.cases[0];
+  const big = by["filter-5000"], top = t.storms.length ? t.storms.reduce((a, b) => b.x > a.x ? b : a) : null;
+  intro(panel, t, `Data: 55,500 items of about 1 KB in 30 channels: 10 of 50 items, 10 of 500 and 10 of 5,000. Each run starts with a fresh database and a fresh Streamgres on ${size(F.streamgres)} pinned cores. One client connects at a time: first ten queries Streamgres has not seen (cold), then 30 more clients asking for a query it already holds (warm).`, [
+    [ms(mid.cold_p50), `cold, ${num(mid.rows)} rows: Streamgres reads PostgreSQL`],
+    [ms(mid.warm_p50), `warm, ${num(mid.rows)} rows: another client already holds the query`],
+    big ? [ms(big.warm_p50), `warm, ${num(big.rows)} rows`] : ["–", ""],
+    top ? [ms(top.all), `until all ${num(top.x)} clients connecting at once had their result`] : ["–", "no storm runs"]]);
+  const s = card(panel, "One client at a time", "Median across runs. “Engine” is Streamgres's own timing of the same step, from /stats, without the socket and our client. It is the closer number to Rindle's engine-only hydrate.");
+  table(s, ["Query", "Rows", "Runs", "Cold p50", "Cold slowest", "Warm p50", "Warm slowest", "Engine cold", "Engine warm", "Correct"],
+    t.cases.map(c => [c.label, num(c.rows), num(c.runs), ms(c.cold_p50), ms(c.cold_max), ms(c.warm_p50), ms(c.warm_max), ms(c.engine_cold), ms(c.engine_warm), right(c.right)]));
+  if (t.storms.length) {
+    const xs = t.storms.map(p => p.x), xmax = Math.ceil(Math.max(...xs) / 400) * 400, pick = sp => t.storms.filter(p => p.spread === sp);
+    chart(panel, "Many clients connecting at once", "Every client opens its socket at the same moment, and each asks for a channel of 500 items: all the same one, or spread over ten. p50 is each client's own wait; “all ready” is from the first connection until the last client had its result.",
+      { title: "Hydrate wait by clients connecting at once", log: true, xmax, x: v => num(v) + " clients", y: v => ms(v), xlabel: "Clients connecting at the same moment",
+        series: [["same", "p50, one query"], ["same", "all ready, one query", "all"], ["ten", "p50, ten queries"], ["ten", "all ready, ten queries", "all"]]
+          .map(([sp, name, key = "p50"], i) => ({ name, color: C[i], points: pick(sp).map(p => [p.x, p[key]]) })) });
+    const s2 = card(panel, "Connecting at once", "Median across runs. “Turned away” counts connection attempts the kernel dropped because Streamgres's accept queue was full; each client retries after about a second. Cores are CPU seconds used during the storm, divided by its length, from once-a-second samples, so they are rough.");
+    table(s2, ["Clients", "Queries", "Runs", "p50", "p99", "Slowest", "All ready", "Turned away, retried", "Streamgres cores", "Load cores", "Failed", "Correct"],
+      t.storms.map(p => [num(p.x), p.spread === "same" ? "one" : "ten", num(p.runs), ms(p.p50), ms(p.p99), ms(p.max), ms(p.all), num(p.overflows), num(p.streamgres_cores, 1), num(p.load_cores, 1), num(p.failed), right(p.right)]));
+  }
+  lists(panel, t.can, t.cannot);
+  const s3 = card(panel, "Every run");
+  table(s3, ["Run", "Case", "Cold p50", "Warm or storm p50", "Correct"], t.runs.map(r => [r.name, r.case, ms(r.cold), ms(r.p50), right(r.right)]));
+  panel.append(el("p", versions(t.versions), "muted"));
+}
+
+function updateTab(panel, t) {
+  const F = t.fences, one = t.points.filter(p => p.clients === 1);
+  intro(panel, t, `The same 55,500 items. One client, then 100, hold the query; one item is edited at a time, every 20 ms after the last edit arrived, 300 edits a run. Every edit moves its item to the top of the sorted queries, so for Page and Top 50 an item enters and another leaves. Streamgres ran on ${size(F.streamgres)} pinned cores.`,
+    one.slice(0, 3).map(p => [ms(p.p50), `p50, ${p.label.split(":")[0]}`]).concat([[num(t.points.reduce((a, p) => a + p.writes, 0)), "edits timed"]]));
+  const s = card(panel, "Time to deliver one change", "Median across runs. “From commit” starts when PostgreSQL confirms; “from send” when the edit was sent, so the truth lies between. The engine columns are Streamgres's own means from /stats: the engine step is closest to Rindle's engine-only update time.");
+  table(s, ["Query", "Clients", "Runs", "p50 from commit", "p99 from commit", "p50 from send", "Commit", "Engine step", "Build pokes", "Poke to socket", "Engine total", "Correct"],
+    t.points.map(p => [p.label, num(p.clients), num(p.runs), ms(p.p50), ms(p.p99), ms(p.sent_p50), ms(p.commit_p50), p.engine_step == null ? "–" : num(p.engine_step * 1000, 0) + " µs", ms(p.flush), ms(p.socket), ms(p.end_to_end), right(p.right)]));
+  lists(panel, t.can, t.cannot);
+  const s2 = card(panel, "Every run");
+  table(s2, ["Run", "Query", "Clients", "p50", "p99", "Missing", "Correct"], t.runs.map(r => [r.name, r.shape, num(r.clients), ms(r.p50), ms(r.p99), num(r.missing), right(r.right)]));
+  panel.append(el("p", versions(t.versions), "muted"));
+}
+
+// Tabs: buttons with the panels' ids in the address, so a link opens the right one.
+const tabs = document.getElementById("tabs"), panels = document.getElementById("panels");
+function select(id) {
+  for (const b of tabs.children) b.setAttribute("aria-selected", b.dataset.id === id);
+  for (const p of panels.children) p.hidden = p.id !== id;
+  history.replaceState(null, "", "#" + id);
+  charts.filter(c => !c.panel.hidden).forEach(c => c.draw());
+}
+for (const t of D.tabs) {
+  const b = el("button", t.title); b.dataset.id = t.id; b.setAttribute("role", "tab"); b.onclick = () => select(t.id); tabs.append(b);
+  const p = el("div"); p.id = t.id; p.setAttribute("role", "tabpanel"); p.hidden = true; panels.append(p);
+  ({ rate: rateTab, busy: busyTab, hydrate: hydrateTab, update: updateTab })[t.id](p, t);
+}
+tabs.onkeydown = e => { const ids = D.tabs.map(t => t.id), i = ids.indexOf(location.hash.slice(1));
+  if (e.key === "ArrowRight" || e.key === "ArrowLeft") { const j = (i + (e.key === "ArrowRight" ? 1 : -1) + ids.length) % ids.length; select(ids[j]); tabs.children[j].focus(); } };
+select(D.tabs.some(t => "#" + t.id === location.hash) ? location.hash.slice(1) : D.tabs[0].id);
+let wait; addEventListener("resize", () => { clearTimeout(wait); wait = setTimeout(() => charts.filter(c => !c.panel.hidden).forEach(c => c.draw()), 120); });
+</script></body></html>

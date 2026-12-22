@@ -1,0 +1,4 @@
+.work/
+target/
+results/*/raw/
+__pycache__/
